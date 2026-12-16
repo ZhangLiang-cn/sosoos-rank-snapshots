@@ -1,0 +1,80 @@
+name: Collect X cross-region rankings
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/collect-x.yml'
+  schedule:
+    - cron: '23 * * * *'
+permissions:
+  contents: write
+concurrency: sosoos-x-world
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Validate public worldwide chart
+        run: |
+          tmp="$(mktemp -d)"
+          curl -fsS --max-time 20 --max-filesize 2500000 https://twtdata.com/twitter-trends/ -o "$tmp/source.html"
+          cat > "$tmp/collect-x.mjs" <<'JS'
+          import {writeFile, mkdir, rename, readFile} from 'node:fs/promises';
+          const source='https://twtdata.com/twitter-trends/';
+          const attribution='https://twtdata.com/research/';
+          const q=(s)=>encodeURIComponent(s);
+          export function parse(html, now=Date.now()){
+           const stamp=html.match(/Updated hourly\s*·\s*last update\s+([0-2]\d):([0-5]\d)\s+UTC/i);
+           if(!stamp||Number(stamp[1])>23)throw Error('No verified upstream time');
+           let fetched=Date.UTC(new Date(now).getUTCFullYear(),new Date(now).getUTCMonth(),new Date(now).getUTCDate(),+stamp[1],+stamp[2]);
+           if(fetched>now+60000)fetched-=86400000;
+           if(now-fetched>7200000)throw Error('Stale source');
+           let list;
+           for(const m of html.matchAll(/<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)){
+            let d;
+            try{d=JSON.parse(m[1]);}catch{continue;}
+            if(d.url===source&&d.mainEntity?.['@type']==='ItemList'&&d.mainEntity.name==='Twitter/X Trends Worldwide')list=d.mainEntity.itemListElement;
+           }
+           if(!Array.isArray(list)||list.length!==10)throw Error('Worldwide chart not found');
+           const used=new Set();
+           const items=list.map((e,i)=>{
+            const title=e.name?.trim();
+            if(e.position!==i+1||!title||title.length>180||/[<>\u0000-\u001f]/.test(title)||used.has(title))throw Error('Invalid chart row');
+            used.add(title);
+            return {title,url:'https://x.com/search?q='+q(title),rank:i+1};
+           });
+           return {schema:1,board:'x_world',upstream:source,fetched_at:Math.floor(fetched/1000),provider:'twtData',licence:'CC BY 4.0',attribution,metric:'cross_region_trend_rank',items};
+          }
+          if(process.argv[1]&&import.meta.url===new URL('file:'+process.argv[1]).href){
+           let html;
+           if(process.argv[2]==='--html-file'&&process.argv[3])html=await readFile(process.argv[3],'utf8');
+           else {
+           const r=await fetch(source,{redirect:'error',signal:AbortSignal.timeout(20000)});
+           if(!r.ok||!(r.headers.get('content-type')||'').includes('text/html'))throw Error('Unexpected source response: '+r.status);
+           const reader=r.body.getReader();
+           let size=0;const parts=[];
+           try{for(;;){const v=await reader.read();if(v.done)break;size+=v.value.length;if(size>2500000)throw Error('Source too large');parts.push(v.value);}}finally{await reader.cancel();}
+           html=new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(parts));
+           }
+           if(Buffer.byteLength(html)>2500000)throw Error('Source too large');
+           const snap=parse(html);
+           const dir='v1/source-snapshots';await mkdir(dir,{recursive:true});
+           await writeFile(dir+'/x_world.json.tmp',JSON.stringify(snap)+'\n');
+           await rename(dir+'/x_world.json.tmp',dir+'/x_world.json');
+           console.log('X worldwide cross-region chart: '+snap.items.length+'; '+new Date(snap.fetched_at*1000).toISOString());
+          }
+          JS
+          node "$tmp/collect-x.mjs" --html-file "$tmp/source.html"
+      - name: Publish attributed X rankings
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add v1/source-snapshots/x_world.json
+          if ! git diff --cached --quiet; then
+            git commit -m "Refresh X cross-region rankings"
+            git push || (git pull --rebase origin main && git push)
+          fi
